@@ -2,311 +2,138 @@ package etl
 
 import (
 	"context"
-	"fmt"
-	"time"
+
+	"github.com/bjaus/etl/batch"
 )
 
-// transformMode indicates which transformation strategy to use.
-type transformMode int
+// Pipeline orchestrates the ETL flow.
+type Pipeline struct {
+	cfg   *config
+	stats *Stats
 
-const (
-	transformModeTransformer transformMode = iota // 1:1 via Transformer interface
-	transformModeExpander                         // 1:N via Expander interface
-)
-
-// Pipeline orchestrates the ETL process.
-type Pipeline[S, T any, C comparable] struct {
-	job Job[S, T, C]
-
-	// Configuration overrides (nil means use interface value or default)
-	transformWorkerCount *int
-	loadWorkerCount      *int
-	batchSize            *int
-	reportInterval       *int
-	drainTimeout         *time.Duration
-
-	// Transformation strategy (detected at construction)
-	txMode      transformMode
-	transformer Transformer[S, T]
-	expander    Expander[S, T]
-
-	// Optional capabilities (detected from job interfaces)
-	filter              Filter[S]
-	errHandler          ErrorHandler
-	progress            ProgressReporter
-	checkpoint          Checkpointer[S, C]
-	starter             Starter
-	stopper             Stopper
-	batcher             Batcher[T]
-	loadBatchSizeIface  LoadBatchSize
-	reportIntervalIface ReportInterval
-	transformWorkers    TransformWorkers
-	loadWorkers         LoadWorkers
-	drainTimeoutIface   DrainTimeout
-}
-
-// New creates a new Pipeline for the given job.
-// The job must implement Job[S, T, C]. Optional interfaces are auto-detected.
-//
-// For transformation, the job must implement one of:
-//   - Transformer[S, T]: 1:1 transform (one input record -> one output record)
-//   - Expander[S, T]: 1:N transform (one input record -> multiple output records)
-//
-// If both Transformer and Expander are implemented, Transformer takes precedence.
-// Panics if neither is implemented.
-func New[S, T any, C comparable](job Job[S, T, C]) *Pipeline[S, T, C] {
-	p := &Pipeline[S, T, C]{
-		job: job,
-	}
-
-	// Detect transformation mode (precedence: Transformer > Expander)
-	if t, ok := any(job).(Transformer[S, T]); ok {
-		p.txMode = transformModeTransformer
-		p.transformer = t
-	} else if e, ok := any(job).(Expander[S, T]); ok {
-		p.txMode = transformModeExpander
-		p.expander = e
-	} else {
-		panic("etl: job must implement Transformer[S, T] or Expander[S, T]")
-	}
-
-	// Auto-detect optional interfaces
-	if f, ok := any(job).(Filter[S]); ok {
-		p.filter = f
-	}
-	if h, ok := any(job).(ErrorHandler); ok {
-		p.errHandler = h
-	}
-	if t, ok := any(job).(ProgressReporter); ok {
-		p.progress = t
-	}
-	if c, ok := any(job).(Checkpointer[S, C]); ok {
-		p.checkpoint = c
-	}
-	if s, ok := any(job).(Starter); ok {
-		p.starter = s
-	}
-	if s, ok := any(job).(Stopper); ok {
-		p.stopper = s
-	}
-	if b, ok := any(job).(Batcher[T]); ok {
-		p.batcher = b
-	}
-	if s, ok := any(job).(LoadBatchSize); ok {
-		p.loadBatchSizeIface = s
-	}
-	if r, ok := any(job).(ReportInterval); ok {
-		p.reportIntervalIface = r
-	}
-	if c, ok := any(job).(TransformWorkers); ok {
-		p.transformWorkers = c
-	}
-	if c, ok := any(job).(LoadWorkers); ok {
-		p.loadWorkers = c
-	}
-	if g, ok := any(job).(DrainTimeout); ok {
-		p.drainTimeoutIface = g
-	}
-
-	return p
-}
-
-// WithTransformWorkers overrides the number of concurrent transform workers.
-// Priority: this method > TransformWorkers interface > DefaultTransformWorkers.
-// Values less than 1 are ignored.
-func (p *Pipeline[S, T, C]) WithTransformWorkers(n int) *Pipeline[S, T, C] {
-	if n >= 1 {
-		p.transformWorkerCount = &n
-	}
-	return p
-}
-
-// WithLoadWorkers overrides the number of concurrent load workers.
-// Priority: this method > LoadWorkers interface > DefaultLoadWorkers.
-// Values less than 1 are ignored.
-func (p *Pipeline[S, T, C]) WithLoadWorkers(n int) *Pipeline[S, T, C] {
-	if n >= 1 {
-		p.loadWorkerCount = &n
-	}
-	return p
-}
-
-// WithLoadBatchSize overrides the number of records to batch before loading.
-// Priority: this method > LoadBatchSize interface > DefaultLoadBatchSize.
-// Values less than 1 are ignored.
-func (p *Pipeline[S, T, C]) WithLoadBatchSize(n int) *Pipeline[S, T, C] {
-	if n >= 1 {
-		p.batchSize = &n
-	}
-	return p
-}
-
-// WithReportInterval overrides how often to report progress (in records).
-// Priority: this method > ProgressReporter interface > DefaultReportInterval.
-// Values less than 1 are ignored.
-func (p *Pipeline[S, T, C]) WithReportInterval(n int) *Pipeline[S, T, C] {
-	if n >= 1 {
-		p.reportInterval = &n
-	}
-	return p
-}
-
-// WithDrainTimeout overrides the graceful shutdown timeout.
-// When the parent context is cancelled, the pipeline will wait up to this duration
-// for in-flight operations to complete before forcing an abort.
-// Priority: this method > DrainTimeout interface > DefaultDrainTimeout.
-// Set to 0 to disable graceful shutdown (immediate abort). Negative values are ignored.
-func (p *Pipeline[S, T, C]) WithDrainTimeout(d time.Duration) *Pipeline[S, T, C] {
-	if d < 0 {
-		return p
-	}
-	p.drainTimeout = &d
-	return p
-}
-
-// transform applies the appropriate transformation based on the detected mode.
-// Returns a slice of transformed records (may be empty, single, or multiple items).
-func (p *Pipeline[S, T, C]) transform(ctx context.Context, src S) ([]T, error) {
-	switch p.txMode {
-	case transformModeTransformer:
-		result, err := p.transformer.Transform(ctx, src)
-		if err != nil {
-			return nil, err
-		}
-		return []T{result}, nil
-
-	case transformModeExpander:
-		return p.expander.Expand(ctx, src)
-
-	default:
-		panic("etl: unknown transform mode")
-	}
-}
-
-// checkpointingEnabled returns true if epoch-based checkpointing is configured.
-func (p *Pipeline[S, T, C]) checkpointingEnabled() bool {
-	return p.checkpoint != nil
+	// Populated by constructors (Scan, Fetch, Seek, Page)
+	runFn func(context.Context) error
 }
 
 // Run executes the pipeline.
-func (p *Pipeline[S, T, C]) Run(ctx context.Context) error {
-	stats := &Stats{}
-
-	if p.starter != nil {
-		ctx = p.starter.Start(ctx)
-	}
-
-	cursor, err := p.loadCheckpoint(ctx, stats)
-	if err != nil {
+func (p *Pipeline) Run(ctx context.Context) error {
+	if err := p.cfg.validate(); err != nil {
 		return err
 	}
-
-	drainCtx, shutdownComplete := p.setupDrainContext(ctx)
-	defer close(shutdownComplete)
-
-	drainedSuccessfully, pipelineErr := p.execute(ctx, drainCtx, cursor, stats)
-
-	if p.stopper != nil {
-		p.stopper.Stop(drainCtx, stats, pipelineErr)
-	}
-
-	return p.handleCompletion(ctx, drainedSuccessfully, pipelineErr)
+	p.stats = &Stats{}
+	return p.runFn(ctx)
 }
 
-// loadCheckpoint loads checkpoint cursor and restores stats if checkpointing is enabled.
-func (p *Pipeline[S, T, C]) loadCheckpoint(ctx context.Context, stats *Stats) (*C, error) {
-	if p.checkpoint == nil {
-		return nil, nil //nolint:nilnil // nil cursor means start from beginning
-	}
-
-	cursor, savedStats, err := p.checkpoint.LoadCheckpoint(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load checkpoint: %w", err)
-	}
-
-	if savedStats != nil {
-		stats.extracted.Store(savedStats.extracted.Load())
-		stats.filtered.Store(savedStats.filtered.Load())
-		stats.transformed.Store(savedStats.transformed.Load())
-		stats.loaded.Store(savedStats.loaded.Load())
-		stats.errors.Store(savedStats.errors.Load())
-	}
-
-	return cursor, nil
+// Stats returns the current statistics.
+func (p *Pipeline) Stats() *Stats {
+	return p.stats
 }
 
-// setupDrainContext creates a context for graceful shutdown with two-phase management:
-// - parent ctx: When cancelled, signals "stop extracting new records"
-// - drainCtx: Allows in-flight transform/load operations to complete within timeout
-func (p *Pipeline[S, T, C]) setupDrainContext(ctx context.Context) (context.Context, chan struct{}) {
-	drainTimeout := p.resolveDrainTimeout()
-	drainCtx, drainCancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	shutdownComplete := make(chan struct{})
-
-	if drainTimeout > 0 {
-		go p.runDrainTimer(ctx, drainTimeout, drainCancel, shutdownComplete)
-	} else {
-		go p.mirrorContextCancel(ctx, drainCancel, shutdownComplete)
+func newPipeline(opts ...Option) *Pipeline {
+	cfg := defaultConfig()
+	for _, opt := range opts {
+		opt(cfg)
 	}
-
-	return drainCtx, shutdownComplete
+	return &Pipeline{cfg: cfg, stats: &Stats{}}
 }
 
-// runDrainTimer starts a timer when parent context is cancelled, cancelling drain context on timeout.
-func (p *Pipeline[S, T, C]) runDrainTimer(ctx context.Context, timeout time.Duration, cancel context.CancelCauseFunc, done <-chan struct{}) {
-	select {
-	case <-ctx.Done():
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			cancel(fmt.Errorf("drain timeout expired after %v", timeout))
-		case <-done:
-			cancel(nil)
-		}
-	case <-done:
-		cancel(nil)
+// buildCollector creates the batch collector from config.
+// If factory is set, returns nil (workers call factory directly).
+// If transformWorkers > 1 and collector is shared, wraps with batch.Safe().
+func buildCollector[T any](cfg *config) batch.Collector[T] {
+	// Factory mode: each worker creates its own collector
+	if cfg.collectorFactory != nil {
+		return nil
 	}
+
+	// Shared collector mode
+	var col batch.Collector[T]
+	switch {
+	case cfg.collector != nil:
+		col = cfg.collector.(batch.Collector[T]) //nolint:forcetypeassert,errcheck // type guaranteed by WithBatchCollector
+	case cfg.batchSize > 0:
+		col = batch.Simple[T](cfg.batchSize)
+	default:
+		col = batch.Simple[T](1)
+	}
+
+	// Wrap with Safe() if multiple workers share the collector.
+	// Safe() is smart: returns unchanged if collector implements ThreadSafe.
+	if cfg.transformWorkers > 1 {
+		col = batch.Safe(col)
+	}
+
+	return col
 }
 
-// mirrorContextCancel cancels drain context when parent context is cancelled (no graceful shutdown).
-func (p *Pipeline[S, T, C]) mirrorContextCancel(ctx context.Context, cancel context.CancelCauseFunc, done <-chan struct{}) {
-	select {
-	case <-ctx.Done():
-		cancel(ctx.Err())
-	case <-done:
-		cancel(nil)
+// createWorkerCollector returns a collector for a single worker.
+// Called when using factory mode.
+func createWorkerCollector[T any](cfg *config) batch.Collector[T] {
+	if cfg.collectorFactory != nil {
+		factory := cfg.collectorFactory.(func() batch.Collector[T]) //nolint:forcetypeassert,errcheck // type guaranteed by WithBatchCollectorFactory
+		return factory()
 	}
-}
-
-// execute runs the pipeline in the appropriate mode.
-func (p *Pipeline[S, T, C]) execute(ctx, drainCtx context.Context, cursor *C, stats *Stats) (bool, error) {
-	if p.checkpointingEnabled() {
-		return p.runWithCheckpoints(ctx, drainCtx, cursor, stats)
-	}
-	return p.runStreaming(ctx, drainCtx, cursor, stats)
-}
-
-// handleCompletion handles checkpoint clearing and error reporting after pipeline execution.
-func (p *Pipeline[S, T, C]) handleCompletion(ctx context.Context, drainedSuccessfully bool, pipelineErr error) error {
-	if pipelineErr != nil {
-		return pipelineErr
-	}
-
-	if p.checkpoint != nil {
-		if ctx.Err() != nil {
-			// Graceful shutdown completed successfully - checkpoint was already saved
-			return nil //nolint:nilerr // intentional: graceful shutdown is not an error
-		}
-		if err := p.checkpoint.ClearCheckpoint(ctx); err != nil {
-			return fmt.Errorf("failed to clear checkpoint: %w", err)
-		}
-	}
-
-	drainTimeout := p.resolveDrainTimeout()
-	if ctx.Err() != nil && (drainTimeout == 0 || !drainedSuccessfully) {
-		return ctx.Err()
-	}
-
 	return nil
+}
+
+// defaultErrorMode returns the default error mode when no handler is configured.
+func (p *Pipeline) defaultErrorMode() ErrorMode {
+	return ErrorModeFail
+}
+
+// resolveRetrier returns stage-specific or global retrier.
+func (p *Pipeline) resolveRetrier(stage Stage) Retrier {
+	switch stage {
+	case StageExtract:
+		if p.cfg.extractRetrier != nil {
+			return p.cfg.extractRetrier
+		}
+	case StageTransform:
+		if p.cfg.transformRetrier != nil {
+			return p.cfg.transformRetrier
+		}
+	case StageLoad:
+		if p.cfg.loadRetrier != nil {
+			return p.cfg.loadRetrier
+		}
+	}
+	return p.cfg.retrier
+}
+
+// resolveRateLimiter returns stage-specific or global rate limiter.
+func (p *Pipeline) resolveRateLimiter(stage Stage) RateLimiter {
+	switch stage {
+	case StageExtract:
+		if p.cfg.extractRateLimiter != nil {
+			return p.cfg.extractRateLimiter
+		}
+	case StageTransform:
+		if p.cfg.transformRateLimiter != nil {
+			return p.cfg.transformRateLimiter
+		}
+	case StageLoad:
+		if p.cfg.loadRateLimiter != nil {
+			return p.cfg.loadRateLimiter
+		}
+	}
+	return p.cfg.rateLimiter
+}
+
+// resolveCircuitBreaker returns stage-specific or global circuit breaker.
+func (p *Pipeline) resolveCircuitBreaker(stage Stage) CircuitBreaker {
+	switch stage {
+	case StageExtract:
+		if p.cfg.extractCircuitBreaker != nil {
+			return p.cfg.extractCircuitBreaker
+		}
+	case StageTransform:
+		if p.cfg.transformCircuitBreaker != nil {
+			return p.cfg.transformCircuitBreaker
+		}
+	case StageLoad:
+		if p.cfg.loadCircuitBreaker != nil {
+			return p.cfg.loadCircuitBreaker
+		}
+	}
+	return p.cfg.circuitBreaker
 }

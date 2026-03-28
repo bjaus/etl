@@ -1,342 +1,524 @@
-# etl
+# ETL Pipeline
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/bjaus/etl.svg)](https://pkg.go.dev/github.com/bjaus/etl)
-[![Go Report Card](https://goreportcard.com/badge/github.com/bjaus/etl)](https://goreportcard.com/report/github.com/bjaus/etl)
-[![CI](https://github.com/bjaus/etl/actions/workflows/ci.yml/badge.svg)](https://github.com/bjaus/etl/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/bjaus/etl/branch/main/graph/badge.svg)](https://codecov.io/gh/bjaus/etl)
+A flexible pipeline framework for moving and transforming data. While "ETL" traditionally means database-to-database work, this package handles any workflow where you need to:
 
-A flexible, high-performance Extract-Transform-Load pipeline framework for Go with interface-based configuration and checkpoint support.
+- Pull data from somewhere (Extract)
+- Optionally transform it
+- Push it somewhere else (Load)
 
-## Features
-
-- **Interface-Based Design** — Implement only the interfaces you need; the pipeline auto-detects capabilities
-- **Concurrent Processing** — Configurable worker pools for transform and load stages
-- **Checkpointing** — Resume interrupted pipelines from the last successful checkpoint
-- **Flexible Batching** — Multiple batching strategies including size, weight, grouping, and striping
-- **Graceful Shutdown** — Configurable drain timeout for clean shutdowns
-- **Progress Reporting** — Built-in progress callbacks with statistics
-- **Error Handling** — Per-stage error handling with skip or fail actions
-- **Iterator-Based Extraction** — Uses Go 1.23+ `iter.Seq2` for memory-efficient streaming
-- **Minimal Dependencies** — Only `golang.org/x/sync` (plus testify for tests)
-
-## Installation
-
-```bash
-go get github.com/bjaus/etl
-```
-
-Requires Go 1.25 or later.
+**Examples beyond databases:** sending emails, calling APIs, processing files, syncing caches, generating reports, publishing events, reindexing search engines, and more.
 
 ## Quick Start
 
+Choose a job type based on your extraction pattern:
+
+| Job Type   | Records       | Resume | Use Case                              |
+| ---------- | ------------- | ------ | ------------------------------------- |
+| `ScanJob`  | One at a time | No     | Database rows, file lines             |
+| `FetchJob` | All at once   | No     | API calls, cached data                |
+| `SeekJob`  | One at a time | Yes    | Large tables with `WHERE id > cursor` |
+| `PageJob`  | In pages      | Yes    | Paginated APIs, cursor-based queries  |
+
 ```go
-package main
-
-import (
-    "context"
-    "fmt"
-    "iter"
-
-    "github.com/bjaus/etl"
-)
-
-type Source struct {
-    ID   int
-    Name string
+// ScanJob: Stream records one at a time
+type UserSync struct {
+    src, dst *sql.DB
 }
 
-type Target struct {
-    ID   int
-    Name string
+func (j *UserSync) Scan(ctx context.Context) iter.Seq2[User, error] {
+    return func(yield func(User, error) bool) {
+        rows, _ := j.src.QueryContext(ctx, "SELECT id, name, email FROM users")
+        defer rows.Close()
+        for rows.Next() {
+            var u User
+            rows.Scan(&u.ID, &u.Name, &u.Email)
+            if !yield(u, nil) { return }
+        }
+    }
 }
 
-type MyJob struct {
-    data []Source
+func (j *UserSync) Load(ctx context.Context, batch []User) error {
+    return j.dst.BulkUpsert(ctx, "users", batch)
 }
 
-func (j *MyJob) Extract(_ context.Context, _ *int) iter.Seq2[Source, error] {
-    return func(yield func(Source, error) bool) {
-        for _, row := range j.data {
-            if !yield(row, nil) {
+// Run it
+func main() {
+    ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+    defer cancel()
+
+    job := &UserSync{src: srcDB, dst: dstDB}
+    if err := etl.Scan(job, etl.WithBatchSize(100)).Run(ctx); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+---
+
+## Job Types
+
+```mermaid
+flowchart LR
+    Q1{How do you<br/>get records?}
+    Q1 -->|One at a time| Q2{Need to<br/>resume?}
+    Q1 -->|In batches| Q3{Need to<br/>resume?}
+    Q2 -->|No| Scan[ScanJob]
+    Q2 -->|Yes| Seek[SeekJob]
+    Q3 -->|No| Fetch[FetchJob]
+    Q3 -->|Yes| Page[PageJob]
+```
+
+### ScanJob — Iterator without cursor
+
+```go
+type ScanJob[S, T any] interface {
+    Scan(ctx context.Context) iter.Seq2[S, error]
+    Load(ctx context.Context, batch []T) error
+}
+
+// Sync users between databases
+type UserSync struct { src, dst *sql.DB }
+
+func (j *UserSync) Scan(ctx context.Context) iter.Seq2[User, error] {
+    // SELECT * FROM users
+}
+
+func (j *UserSync) Load(ctx context.Context, batch []User) error {
+    return j.dst.BulkUpsert(ctx, "users", batch)
+}
+
+etl.Scan(job, etl.WithBatchSize(500)).Run(ctx)
+```
+
+### FetchJob — Single batch
+
+```go
+type FetchJob[S, T any] interface {
+    Fetch(ctx context.Context) ([]S, error)
+    Load(ctx context.Context, batch []T) error
+}
+
+// Fetch active settings from API
+type SettingsSync struct { api *settings.Client; db *sql.DB }
+
+func (j *SettingsSync) Fetch(ctx context.Context) ([]Setting, error) {
+    return j.api.ListActive(ctx)
+}
+
+func (j *SettingsSync) Load(ctx context.Context, batch []Setting) error {
+    return j.db.BulkUpsert(ctx, "settings", batch)
+}
+
+etl.Fetch(job, etl.WithBatchSize(100)).Run(ctx)
+```
+
+### SeekJob — Iterator with cursor (resumable)
+
+```go
+type SeekResult[S, C any] struct {
+    Record S
+    Cursor C
+}
+
+type SeekJob[S, T, C comparable] interface {
+    Seek(ctx context.Context, cursor C) iter.Seq2[SeekResult[S, C], error]
+    Load(ctx context.Context, batch []T) error
+}
+
+// Backfill audit log with resume capability
+type AuditBackfill struct {
+    db *sql.DB
+}
+
+func (j *AuditBackfill) Seek(ctx context.Context, cursor int64) iter.Seq2[etl.SeekResult[AuditEntry, int64], error] {
+    return func(yield func(etl.SeekResult[AuditEntry, int64], error) bool) {
+        rows, err := j.db.Query("SELECT id, action, user_id FROM audit_log WHERE id > $1 ORDER BY id", cursor)
+        if err != nil {
+            yield(etl.SeekResult[AuditEntry, int64]{}, err)
+            return
+        }
+        defer rows.Close()
+
+        for rows.Next() {
+            var e AuditEntry
+            rows.Scan(&e.ID, &e.Action, &e.UserID)
+
+            res := etl.SeekResult[AuditEntry, int64]{Record: e, Cursor: e.ID}
+            if !yield(res, nil) {
                 return
             }
         }
     }
 }
 
-func (j *MyJob) Transform(_ context.Context, src Source) (Target, error) {
-    return Target{ID: src.ID, Name: src.Name + "!"}, nil
+func (j *AuditBackfill) Load(ctx context.Context, batch []AuditEntry) error {
+    // Insert into analytics table
 }
 
-func (j *MyJob) Load(_ context.Context, batch []Target) error {
-    for _, t := range batch {
-        fmt.Printf("Loaded: %d %s\n", t.ID, t.Name)
-    }
-    return nil
-}
-
-func main() {
-    job := &MyJob{
-        data: []Source{
-            {ID: 1, Name: "Alice"},
-            {ID: 2, Name: "Bob"},
-        },
-    }
-
-    err := etl.New[Source, Target, int](job).Run(context.Background())
-    if err != nil {
-        panic(err)
-    }
-}
+etl.Seek(job,
+    etl.WithBatchSize(500),
+    etl.WithCheckpointer(checkpointer),
+    etl.WithCheckpointEvery(5000),
+).Run(ctx)
 ```
 
-## Core Interfaces
-
-### Required: Job Interface
-
-Your job must implement three methods:
+### PageJob — Paginated with cursor (resumable)
 
 ```go
-type Job[S, T any, C comparable] interface {
-    Extract(ctx context.Context, cursor *C) iter.Seq2[S, error]
-    Transform(ctx context.Context, src S) (T, error)
+type PageResult[S, C any] struct {
+    Records []S
+    Cursor  C
+}
+
+type PageJob[S, T, C comparable] interface {
+    Page(ctx context.Context, cursor C) (PageResult[S, C], error)
     Load(ctx context.Context, batch []T) error
 }
-```
 
-### Optional Interfaces
-
-Implement these for additional capabilities:
-
-| Interface | Methods | Description |
-|-----------|---------|-------------|
-| `Filter[S]` | `Include(S) bool` | Pre-transform filtering |
-| `Expander[S, T]` | `Expand(ctx, S) ([]T, error)` | One-to-many transformation |
-| `Batcher[T]` | `Batch([]T) [][]T` | Custom batching logic |
-| `ErrorHandler` | `OnError(ctx, Stage, error) Action` | Per-stage error handling |
-| `ProgressReporter` | `ReportInterval() int`, `OnProgress(ctx, *Stats)` | Progress callbacks |
-| `Checkpointer[S, C]` | `CheckpointInterval() int`, `Cursor(S) C`, `LoadCheckpoint(ctx)`, `SaveCheckpoint(ctx, C, *Stats)`, `ClearCheckpoint(ctx)` | Resumable pipelines |
-| `Starter` | `Start(ctx) context.Context` | Pre-run setup |
-| `Stopper` | `Stop(ctx, *Stats, error)` | Post-run cleanup |
-
-## Configuration
-
-Configure via method chaining or implement corresponding interfaces:
-
-```go
-err := etl.New[Source, Target, int](job).
-    WithTransformWorkers(4).      // Concurrent transform workers
-    WithLoadWorkers(2).           // Concurrent load workers
-    WithLoadBatchSize(100).       // Records per batch
-    WithReportInterval(1000).     // Progress report every N records
-    WithDrainTimeout(time.Minute).// Graceful shutdown timeout
-    Run(ctx)
-```
-
-Or implement interfaces in your job:
-
-```go
-func (j *MyJob) TransformWorkers() int    { return 4 }
-func (j *MyJob) LoadWorkers() int         { return 2 }
-func (j *MyJob) LoadBatchSize() int       { return 100 }
-func (j *MyJob) DrainTimeout() time.Duration { return time.Minute }
-```
-
-Configuration priority: `WithXxx()` methods > interface implementations > defaults.
-
-## Batching Strategies
-
-### Size-Based (Default)
-
-```go
-batcher := etl.SizeBatcher[Target](100)
-// [[0-99], [100-199], [200-249]]
-```
-
-### Weight-Based
-
-Batch by cumulative weight (e.g., SQL parameter limits):
-
-```go
-// Each row uses 5 params; Postgres allows 65535 per statement
-batcher := etl.WeightedBatcher(func(t Target) int { return 5 }, 65535)
-```
-
-### Group By Field
-
-Keep related records together:
-
-```go
-batcher := etl.GroupByField(func(t Target) string { return t.Category })
-// All items with same category in one batch
-```
-
-### Group By Field with Size Limit
-
-```go
-batcher := etl.GroupByFieldWithSizeLimit(
-    func(t Target) string { return t.Category },
-    50, // Max 50 items per batch
-)
-```
-
-### Stripe Batcher
-
-Hash-stripe for parallel load workers without lock contention:
-
-```go
-batcher := etl.StripeBatcher(
-    func(t Target) string { return t.UserID },
-    4,   // Number of stripes (match load workers)
-    500, // Max batch size
-)
-```
-
-### Combine Batchers
-
-Chain multiple strategies:
-
-```go
-batcher := etl.CombineBatchers(
-    etl.GroupByField(func(t Target) string { return t.Category }),
-    etl.WeightedBatcher(func(t Target) int { return t.Size }, 10*1024),
-)
-```
-
-### No Batching
-
-Send everything in one batch:
-
-```go
-batcher := etl.NoBatcher[Target]()
-```
-
-## Checkpointing
-
-For resumable pipelines, implement `Checkpointer`:
-
-```go
-func (j *MyJob) CheckpointInterval() int { return 5000 }
-
-func (j *MyJob) Cursor(src Source) int64 { return src.ID }
-
-func (j *MyJob) LoadCheckpoint(ctx context.Context) (*int64, *etl.Stats, error) {
-    // Load from database/file
-    cursor, stats, err := j.db.LoadCheckpoint(ctx, j.jobID)
-    return cursor, stats, err
+// Process paginated API
+type APISync struct {
+    api *external.Client
+    db  *sql.DB
 }
 
-func (j *MyJob) SaveCheckpoint(ctx context.Context, cursor int64, stats *etl.Stats) error {
-    return j.db.SaveCheckpoint(ctx, j.jobID, cursor, stats)
+func (j *APISync) Page(ctx context.Context, cursor string) (etl.PageResult[Record, string], error) {
+    resp, err := j.api.List(ctx, cursor, 100)
+    if err != nil {
+        return etl.PageResult[Record, string]{}, err
+    }
+
+    res := etl.PageResult[Record, string]{
+        Records: resp.Records,
+        Cursor:  resp.NextCursor,
+    }
+    return res, nil
 }
 
-func (j *MyJob) ClearCheckpoint(ctx context.Context) error {
-    return j.db.ClearCheckpoint(ctx, j.jobID)
+func (j *APISync) Load(ctx context.Context, batch []Record) error {
+    return j.db.BulkUpsert(ctx, "records", batch)
+}
+
+etl.Page(job,
+    etl.WithBatchSize(100),
+    etl.WithCheckpointer(checkpointer),
+    etl.WithCheckpointEvery(10),
+).Run(ctx)
+```
+
+---
+
+## Transformation
+
+When source and target types differ (`S != T`), implement `Transformer` or `Expander`:
+
+### Transformer (1:1)
+
+One input produces one output:
+
+```go
+type RecordIngestion struct { sourceID string }
+
+func (j *RecordIngestion) Transform(ctx context.Context, raw RawRecord) (Record, error) {
+    return Record{
+        SourceID:    j.sourceID,
+        ExternalID:  raw.ExternalID,
+        Name:        strings.TrimSpace(raw.Name),
+        Amount:      raw.Amount,
+    }, nil
 }
 ```
 
-When checkpointing is enabled:
-- Records are processed in epochs of `CheckpointInterval()` records
-- Checkpoint is saved after each successful epoch
-- On restart, pipeline resumes from the last saved cursor
+### Expander (1:N)
+
+One input produces multiple outputs:
+
+```go
+type OrderSplitter struct {}
+
+func (j *OrderSplitter) Expand(ctx context.Context, order Order) ([]LineItem, error) {
+    items := make([]LineItem, 0, len(order.Items))
+    for _, item := range order.Items {
+        items = append(items, LineItem{
+            OrderID:  order.ID,
+            ItemID:   item.ID,
+            Quantity: item.Qty,
+            Total:    item.Price * float64(item.Qty),
+        })
+    }
+    return items, nil
+}
+```
+
+When `S == T`, no transformation is needed — records pass through unchanged.
+
+---
+
+## Filtering
+
+Skip records before transformation:
+
+```go
+type NotificationJob struct { blockedDomains map[string]bool }
+
+func (j *NotificationJob) Include(user User) bool {
+    domain := strings.Split(user.Email, "@")[1]
+    return user.OptIn &&
+           user.Active &&
+           !j.blockedDomains[domain]
+}
+```
+
+---
+
+## Batching
+
+Control how records are grouped for loading:
+
+```go
+import "github.com/bjaus/etl/batch"
+
+// Simple size-based batching
+etl.Scan(job, etl.WithBatchSize(500)).Run(ctx)
+
+// Group by key
+etl.Scan(job,
+    etl.WithBatchCollector(batch.Grouped[Payment, int64](500, func(p Payment) int64 {
+        return p.UserID
+    })),
+).Run(ctx)
+
+// Stripe across workers
+etl.Scan(job,
+    etl.WithBatchCollector(batch.Striped[Event](4, 500, func(e Event) int {
+        return hash(e.PartitionKey)
+    })),
+    etl.WithLoadWorkers(4),
+).Run(ctx)
+```
+
+See [docs/batching.md](docs/batching.md) for all built-in collectors.
+
+---
 
 ## Error Handling
 
-Without `ErrorHandler`, the pipeline stops on first error. With it:
+Handle errors per stage:
 
 ```go
-func (j *MyJob) OnError(ctx context.Context, stage etl.Stage, err error) etl.Action {
+type RecordIngestion struct { logger *slog.Logger }
+
+func (j *RecordIngestion) OnError(ctx context.Context, stage etl.Stage, err error) etl.ErrorMode {
     switch stage {
     case etl.StageExtract:
-        slog.Warn("skipping bad record", "error", err)
-        return etl.ActionSkip
+        j.logger.Warn("skipping malformed record", "error", err)
+        return etl.ErrorModeSkip
     case etl.StageTransform:
-        slog.Error("transform failed", "error", err)
-        return etl.ActionSkip
+        if errors.Is(err, ErrMissingField) {
+            return etl.ErrorModeSkip
+        }
+        return etl.ErrorModeFail
     case etl.StageLoad:
-        return etl.ActionFail // Stop on load errors
+        return etl.ErrorModeFail
     }
-    return etl.ActionFail
+    return etl.ErrorModeFail
 }
 ```
 
-## Progress Reporting
+Or send to a dead letter queue:
 
 ```go
-func (j *MyJob) ReportInterval() int { return 10000 }
+func (j *RecordIngestion) OnLoadError(ctx context.Context, batch []Record, err error) etl.ErrorMode {
+    return etl.ErrorModeDeadLetter
+}
 
-func (j *MyJob) OnProgress(ctx context.Context, stats *etl.Stats) {
-    slog.Info("progress",
+func (j *RecordIngestion) DeadLetterLoad(ctx context.Context, batch []Record, err error) error {
+    // Send to SQS, S3, database table, etc.
+    return j.dlq.Send(ctx, batch, err)
+}
+```
+
+See [docs/error-handling.md](docs/error-handling.md) for more patterns.
+
+---
+
+## Checkpointing
+
+For long-running jobs that may be interrupted:
+
+```go
+type AuditBackfill struct { db *sql.DB; jobID string }
+
+func (j *AuditBackfill) Seek(ctx context.Context, cursor int64) iter.Seq2[etl.SeekResult[AuditEntry, int64], error] {
+    return func(yield func(etl.SeekResult[AuditEntry, int64], error) bool) {
+        rows, _ := j.db.QueryContext(ctx, "SELECT id, action FROM audit_log WHERE id > $1 ORDER BY id", cursor)
+        defer rows.Close()
+        for rows.Next() {
+            var e AuditEntry
+            rows.Scan(&e.ID, &e.Action)
+
+            res := etl.SeekResult[AuditEntry, int64]{Record: e, Cursor: e.ID}
+            if !yield(res, nil) {
+                return
+            }
+        }
+    }
+}
+
+func (j *AuditBackfill) Load(ctx context.Context, batch []AuditEntry) error {
+    // Insert into analytics table
+}
+
+// Run with checkpointing every 5000 records loaded
+cp := NewDBCheckpointer[int64](db, "audit-backfill")
+etl.Seek(job,
+    etl.WithCheckpointer(cp),
+    etl.WithCheckpointEvery(5000),
+    etl.WithBatchSize(500),
+).Run(ctx)
+```
+
+See [docs/checkpointing.md](docs/checkpointing.md) for example implementations.
+
+---
+
+## Resilience
+
+Plug in any retry, rate limiting, or circuit breaker library:
+
+```go
+import "github.com/bjaus/etl/resilience"
+
+// Rate limit API calls
+limiter, _ := resilience.NewTokenBucketLimiter(100, 10)
+etl.Scan(job,
+    etl.WithExtractRateLimiter(limiter),
+).Run(ctx)
+
+// Retry with backoff
+retrier := resilience.NewRetrier(
+    resilience.WithMaxAttempts(5),
+    resilience.WithInitialDelay(100*time.Millisecond),
+)
+etl.Scan(job,
+    etl.WithLoadRetrier(retrier),
+).Run(ctx)
+
+// Circuit breaker for database
+breaker := resilience.NewCircuitBreaker("db-load",
+    resilience.WithBreakerThreshold(5),
+)
+etl.Scan(job,
+    etl.WithLoadCircuitBreaker(breaker),
+).Run(ctx)
+```
+
+See [docs/resilience.md](docs/resilience.md) for more patterns.
+
+---
+
+## Progress Reporting
+
+Track progress during execution:
+
+```go
+type DataProcessor struct {
+    logger *slog.Logger
+}
+
+func (j *DataProcessor) OnProgress(ctx context.Context, stats *etl.Stats) {
+    j.logger.Info("progress",
         "extracted", stats.Extracted(),
-        "transformed", stats.Transformed(),
         "loaded", stats.Loaded(),
         "errors", stats.Errors(),
     )
 }
+
+etl.Scan(job, etl.WithReportEvery(10000)).Run(ctx)
 ```
+
+---
 
 ## Lifecycle Hooks
 
+Setup and teardown:
+
 ```go
-func (j *MyJob) Start(ctx context.Context) context.Context {
-    j.startTime = time.Now()
-    slog.Info("pipeline starting")
+type TracedJob struct { span trace.Span }
+
+func (j *TracedJob) Start(ctx context.Context) context.Context {
+    ctx, j.span = tracer.Start(ctx, "etl.job")
     return ctx
 }
 
-func (j *MyJob) Stop(ctx context.Context, stats *etl.Stats, err error) {
-    elapsed := time.Since(j.startTime)
-    rate := float64(stats.Loaded()) / elapsed.Seconds()
+func (j *TracedJob) Stop(ctx context.Context, stats *etl.Stats, err error) {
+    j.span.SetAttributes(attribute.Int64("records.loaded", stats.Loaded()))
     if err != nil {
-        slog.Error("pipeline failed", "error", err, "loaded", stats.Loaded())
-    } else {
-        slog.Info("pipeline complete", "loaded", stats.Loaded(), "rate", rate)
+        j.span.RecordError(err)
     }
+    j.span.End()
 }
 ```
 
-## Graceful Shutdown
+See [docs/hooks.md](docs/hooks.md) for all available hooks.
 
-Handle SIGINT/SIGTERM for graceful shutdown:
+---
+
+## Configuration Options
 
 ```go
-ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-defer cancel()
+etl.Scan(job,
+    // Batching
+    etl.WithBatchSize(500),
+    etl.WithBatchTimeout(5*time.Second),
+    etl.WithBatchCollector(customCollector),
 
-err := etl.New[Source, Target, int64](job).
-    WithDrainTimeout(30 * time.Second).
-    Run(ctx)
+    // Concurrency
+    etl.WithTransformWorkers(8),
+    etl.WithLoadWorkers(4),
+
+    // Graceful shutdown
+    etl.WithDrainTimeout(2*time.Minute),
+
+    // Progress
+    etl.WithReportEvery(10000),
+
+    // Resilience
+    etl.WithRetrier(retrier),
+    etl.WithRateLimiter(limiter),
+    etl.WithCircuitBreaker(breaker),
+
+    // Panic recovery
+    etl.WithPanicRecovery(),
+).Run(ctx)
 ```
 
-## Execution Modes
+---
 
-### Streaming Mode (Default)
+## Interface Reference
 
-Records flow through the pipeline with concurrent stages. Use when checkpointing is not implemented.
+| Interface           | Purpose                        |
+| ------------------- | ------------------------------ |
+| `ScanJob[S, T]`     | Iterator-based extraction      |
+| `FetchJob[S, T]`    | Single-batch extraction        |
+| `SeekJob[S, T, C]`  | Resumable iterator with cursor |
+| `PageJob[S, T, C]`  | Resumable paginated extraction |
+| `Transformer[S, T]` | 1:1 transformation             |
+| `Expander[S, T]`    | 1:N transformation             |
+| `Filter[S]`         | Skip records before transform  |
+| `Checkpointer[C]`   | Resume capability              |
+| `ErrorHandler`      | Error handling decisions       |
+| `ProgressReporter`  | Progress callbacks             |
+| `Starter`           | Setup before extraction        |
+| `Stopper`           | Cleanup after completion       |
 
-### Epoch Mode
+---
 
-When `Checkpointer` is implemented, records are processed in epochs:
-1. Extract up to `CheckpointInterval()` records
-2. Transform and load with concurrency
-3. Save checkpoint
-4. Repeat
+## Documentation
 
-## Best Practices
-
-1. **Idempotent Loads** — Use UPSERT for safe restarts and checkpoint boundaries
-2. **Generous Checkpoint Intervals** — 1000-10000 balances recovery granularity vs overhead
-3. **Match Load Workers to Connection Pool** — Avoid connection exhaustion
-4. **Use Stripe Batching for Parallel Loads** — Prevents lock contention on same rows
-
-## Testing
-
-Comprehensive test coverage including concurrent scenarios:
-
-```bash
-go test -v ./...
-```
-
-## License
-
-MIT License - see [LICENSE](LICENSE) for details.
+- [DESIGN.md](DESIGN.md) — Complete API reference
+- [docs/batching.md](docs/batching.md) — All built-in collectors
+- [docs/checkpointing.md](docs/checkpointing.md) — Checkpointer implementations
+- [docs/error-handling.md](docs/error-handling.md) — Error modes and dead-lettering
+- [docs/resilience.md](docs/resilience.md) — Retry, rate limiting, circuit breakers
+- [docs/hooks.md](docs/hooks.md) — All lifecycle and stage hooks
+- [docs/examples.md](docs/examples.md) — Comprehensive examples
