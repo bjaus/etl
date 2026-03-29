@@ -1,11 +1,22 @@
 package etl
 
 import (
-	"context"
-	"iter"
+	"errors"
+	"sync/atomic"
+	"time"
 )
 
-// Stage identifies where in the pipeline an event occurred.
+// Sentinel errors for pipeline-level conditions.
+// Use errors.Is to check, wrap with fmt.Errorf or errors.Join.
+var (
+	ErrCircuitOpen   = errors.New("circuit breaker open")
+	ErrDrainTimeout  = errors.New("drain timeout exceeded")
+	ErrInvalidConfig = errors.New("invalid configuration")
+	ErrPanic         = errors.New("panic recovered")
+	ErrStopped       = errors.New("pipeline stopped")
+)
+
+// Stage represents a pipeline stage.
 type Stage string
 
 const (
@@ -14,79 +25,74 @@ const (
 	StageLoad      Stage = "load"
 )
 
-// Action tells the pipeline what to do after an error.
-type Action string
+// ErrorMode determines how errors are handled.
+type ErrorMode int
 
 const (
-	ActionFail Action = "fail" // Stop pipeline and return error
-	ActionSkip Action = "skip" // Skip this record and continue
+	ErrorModeFail       ErrorMode = iota // Stop pipeline (default)
+	ErrorModeSkip                        // Skip record, continue
+	ErrorModeDeadLetter                  // Send to DLQ, then skip
 )
 
-// Job defines the core ETL operations. This is the only required interface to
-// implement.
-//
-// The type parameters are:
-//   - S: source record type (extracted from the data source)
-//   - T: target record type (loaded to the destination)
-//   - C: cursor type for checkpoint-based resumability (use any if not needed)
-//
-// For transformation, implement one of:
-//   - [Transformer]: 1:1 transform (one input record -> one output record)
-//   - [Expander]: 1:N transform (one input record -> multiple output records)
-//
-// If both are implemented, Transformer takes precedence.
-type Job[S, T any, C comparable] interface {
-	// Extract yields records from the source.
-	// cursor is nil on fresh start, or the last checkpoint cursor on resume.
-	// If Checkpointer[S, C] is not implemented, cursor is always nil.
-	Extract(ctx context.Context, cursor *C) iter.Seq2[S, error]
-
-	// Load writes a batch of records to the destination.
-	// Should be idempotent (UPSERT) to handle potential re-processing.
-	Load(ctx context.Context, batch []T) error
+// Stats holds pipeline execution statistics.
+// Contains only cumulative counters that can be checkpointed and restored.
+// Timing is excluded; jobs track per-run timing in Start/Stop hooks.
+type Stats struct {
+	extracted   atomic.Int64
+	filtered    atomic.Int64
+	transformed atomic.Int64
+	loaded      atomic.Int64
+	errors      atomic.Int64
 }
 
-// Transformer converts one input record to one output record. Use this for
-// simple 1:1 mappings where each source record produces exactly one target
-// record.
-//
-// When to use Transformer vs Expander:
-//   - Transformer: field mapping, format conversion, enrichment — one in, one out
-//   - Expander: denormalization, splitting — one source record produces a variable
-//     number of output records (including zero, which acts as a filter)
-//
-// Example:
-//
-//	func (j *MyJob) Transform(ctx context.Context, src Source) (Target, error) {
-//	    return Target{
-//	        ID:   src.ID,
-//	        Name: strings.ToUpper(src.Name),
-//	    }, nil
-//	}
-type Transformer[S, T any] interface {
-	Transform(ctx context.Context, src S) (T, error)
+func (s *Stats) Extracted() int64 { return s.extracted.Load() }
+
+func (s *Stats) Filtered() int64 { return s.filtered.Load() }
+
+func (s *Stats) Transformed() int64 { return s.transformed.Load() }
+
+func (s *Stats) Loaded() int64 { return s.loaded.Load() }
+
+func (s *Stats) Errors() int64 { return s.errors.Load() }
+
+func (s *Stats) incExtracted() { s.extracted.Add(1) }
+
+func (s *Stats) incFiltered() { s.filtered.Add(1) }
+
+func (s *Stats) incTransformed(n int64) { s.transformed.Add(n) }
+
+func (s *Stats) incLoaded(n int64) { s.loaded.Add(n) }
+
+func (s *Stats) incErrors() { s.errors.Add(1) }
+
+func (s *Stats) restore(other *Stats) {
+	s.extracted.Store(other.extracted.Load())
+	s.filtered.Store(other.filtered.Load())
+	s.transformed.Store(other.transformed.Load())
+	s.loaded.Store(other.loaded.Load())
+	s.errors.Store(other.errors.Load())
 }
 
-// Expander converts one input record to multiple output records. Use this when
-// a single source record needs to produce a variable number of target records.
-//
-// Returning an empty or nil slice effectively filters the record out — no
-// target records are produced and nothing reaches the load stage.
-//
-// When to use:
-//   - Denormalization: a source row with nested items produces one target per item
-//   - Splitting: a source record contains multiple logical entities
-//   - Conditional expansion: some records produce targets, others don't
-//
-// Example:
-//
-//	func (j *MyJob) Expand(ctx context.Context, src Source) ([]Target, error) {
-//	    targets := make([]Target, 0, len(src.Items))
-//	    for _, item := range src.Items {
-//	        targets = append(targets, Target{ParentID: src.ID, ItemID: item.ID})
-//	    }
-//	    return targets, nil
-//	}
-type Expander[S, T any] interface {
-	Expand(ctx context.Context, src S) ([]T, error)
+// clock provides time operations (internal use only).
+type clock interface {
+	Now() time.Time
+	NewTicker(d time.Duration) ticker
 }
+
+// ticker abstracts time.Ticker.
+type ticker interface {
+	C() <-chan time.Time
+	Stop()
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+func (realClock) NewTicker(d time.Duration) ticker {
+	return &realTicker{time.NewTicker(d)}
+}
+
+type realTicker struct{ *time.Ticker }
+
+func (t *realTicker) C() <-chan time.Time { return t.Ticker.C }
